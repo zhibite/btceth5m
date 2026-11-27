@@ -12,5 +12,7 @@ logs/
 *.db
 *.db-shm
 *.db-wal
-docs/
-research/
+# Local research harness and docs (not deployed). Anchored so the tracked
+# src/research calibration tool is not accidentally ignored.
+/docs/
+/research/

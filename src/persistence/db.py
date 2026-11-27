@@ -138,6 +138,51 @@ CREATE TABLE IF NOT EXISTS maker_shadow (
   UNIQUE(asset, start_ts)
 );
 
+CREATE TABLE IF NOT EXISTS window_snapshots (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts              REAL NOT NULL,
+  asset           TEXT NOT NULL,
+  start_ts        INTEGER NOT NULL,
+  end_ts          INTEGER NOT NULL,
+  checkpoint_s    INTEGER NOT NULL,
+  rel_s           REAL,
+  slug            TEXT,
+  status          TEXT,
+  trading_enabled INTEGER,
+  trading_mode    TEXT,
+  p0              REAL,
+  p0_source       TEXT,
+  spot            REAL,
+  twap60          REAL,
+  sigma           REAL,
+  fair_up         REAL,
+  fair_down       REAL,
+  e_close         REAL,
+  sd              REAL,
+  z               REAL,
+  observed_s      REAL,
+  remaining_s     REAL,
+  up_token        TEXT,
+  down_token      TEXT,
+  up_bid          REAL,
+  up_ask          REAL,
+  up_mid          REAL,
+  up_spread       REAL,
+  up_depth        REAL,
+  up_age_s        REAL,
+  down_bid        REAL,
+  down_ask        REAL,
+  down_mid        REAL,
+  down_spread     REAL,
+  down_depth      REAL,
+  down_age_s      REAL,
+  best_side       TEXT,
+  best_edge       REAL,
+  outcome         TEXT,
+  final_price     REAL,
+  UNIQUE(asset, start_ts, checkpoint_s)
+);
+
 CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
   value TEXT
@@ -172,6 +217,8 @@ CREATE INDEX IF NOT EXISTS idx_fills_ts ON fills(ts);
 CREATE INDEX IF NOT EXISTS idx_positions_settled ON positions(settled_ts);
 CREATE INDEX IF NOT EXISTS idx_maker_shadow_ts ON maker_shadow(ts);
 CREATE INDEX IF NOT EXISTS idx_maker_shadow_settled ON maker_shadow(settled_ts);
+CREATE INDEX IF NOT EXISTS idx_window_snapshots_asset_start ON window_snapshots(asset, start_ts);
+CREATE INDEX IF NOT EXISTS idx_window_snapshots_ts ON window_snapshots(ts);
 CREATE INDEX IF NOT EXISTS idx_latency_buckets_ts ON latency_buckets(bucket_ts);
 CREATE INDEX IF NOT EXISTS idx_latency_events_ts ON latency_events(ts);
 """
@@ -215,6 +262,52 @@ _MAKER_SHADOW_FIELDS = {
     "pnl",
     "taker_pnl",
     "settled_ts",
+}
+
+# Columns the read-only window snapshotter may write. It never touches
+# orders/positions/settings; keeping the whitelist explicit prevents a typo
+# from silently writing a wrong column.
+_WINDOW_SNAPSHOT_FIELDS = {
+    "ts",
+    "asset",
+    "start_ts",
+    "end_ts",
+    "checkpoint_s",
+    "rel_s",
+    "slug",
+    "status",
+    "trading_enabled",
+    "trading_mode",
+    "p0",
+    "p0_source",
+    "spot",
+    "twap60",
+    "sigma",
+    "fair_up",
+    "fair_down",
+    "e_close",
+    "sd",
+    "z",
+    "observed_s",
+    "remaining_s",
+    "up_token",
+    "down_token",
+    "up_bid",
+    "up_ask",
+    "up_mid",
+    "up_spread",
+    "up_depth",
+    "up_age_s",
+    "down_bid",
+    "down_ask",
+    "down_mid",
+    "down_spread",
+    "down_depth",
+    "down_age_s",
+    "best_side",
+    "best_edge",
+    "outcome",
+    "final_price",
 }
 
 _MAKER_SHADOW_SELECT = """
@@ -674,6 +767,32 @@ class Database:
         since = time.time() - float(days) * 86400.0
         row = self._one("SELECT COUNT(*) AS n FROM maker_shadow WHERE ts >= ?", (since,))
         return int(row["n"]) if row else 0
+
+    # ── window snapshots (offline calibration) ───────────────────────────
+    def insert_window_snapshot(self, **fields: Any) -> int:
+        """Append one fixed-checkpoint snapshot. Never used by trading logic."""
+        cols = [key for key in fields if key in _WINDOW_SNAPSHOT_FIELDS]
+        if not cols:
+            raise ValueError("no window_snapshot fields supplied")
+        placeholders = ",".join("?" for _ in cols)
+        cur = self._exec(
+            f"INSERT OR IGNORE INTO window_snapshots ({','.join(cols)}) "
+            f"VALUES ({placeholders})",
+            tuple(fields[key] for key in cols),
+        )
+        return int(cur.lastrowid or 0)
+
+    def window_snapshot_rows(
+        self, asset: str, start_ts: int
+    ) -> list[dict[str, Any]]:
+        return self._query(
+            "SELECT * FROM window_snapshots WHERE asset=? AND start_ts=? "
+            "ORDER BY checkpoint_s",
+            (str(asset).upper(), int(start_ts)),
+        )
+
+    def count_window_snapshots(self) -> int:
+        return self._count("window_snapshots")
 
     def daily_realized(
         self, date_str: str, asset: str | None = None

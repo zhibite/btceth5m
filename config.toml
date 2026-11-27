@@ -43,6 +43,15 @@ TWAP = true
 GZIP = true
 RETENTION_DAYS = 14
 
+# 只读校准快照：每个窗口在固定秒数记录 fair / σ / 盘口，写入
+# poly5m.db 的 window_snapshots 表。它不参与任何交易决策，只用于
+# `python -m src.research.calibration` 做 walk-forward 校准。
+SNAPSHOT_ENABLED = true
+SNAPSHOT_CHECKPOINTS = "60,120,180,210,240,270"
+# 引擎 tick 偶尔延迟时，检查点在此宽限内仍会记录；超过则跳过，避免用
+# 过期状态补一个不真实的快照。
+SNAPSHOT_GRACE_S = 10.0
+
 [WEB]
 # 127.0.0.1 is safe by default. To expose the dashboard set HOST="0.0.0.0"
 # and a non-empty PASSWORD (HTTP Basic auth).

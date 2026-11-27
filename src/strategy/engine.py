@@ -25,6 +25,7 @@ from src.infra.logging import get_logger
 from src.market.models import PaperPosition, SignalSnapshot, WindowMarket
 from src.market.window_manager import WindowManager
 from src.persistence.db import Database
+from src.recording.snapshots import WindowSnapshotter
 from src.strategy.fair_value import fair_probability
 from src.strategy.risk import KillSwitch, RiskManager
 
@@ -50,10 +51,12 @@ class StrategyEngine:
         router: BrokerRouter,
         latency=None,
         maker_shadow: Optional[MakerShadow] = None,
+        snapshotter: Optional[WindowSnapshotter] = None,
     ) -> None:
         self.settings = settings
         self.latency = latency
         self.maker_shadow = maker_shadow
+        self.snapshotter = snapshotter
         self.runtime = runtime
         self.db = db
         self.kill = killswitch
@@ -134,6 +137,28 @@ class StrategyEngine:
         set_watch = getattr(self.rtds, "set_watch_assets", None)
         if callable(set_watch):
             set_watch(active)
+
+    def _capture_snapshot(
+        self, asset: str, market: WindowMarket, now: float, params
+    ) -> None:
+        """Write a fixed-checkpoint calibration snapshot (never used for entry).
+
+        Kept in a try/except so a full disk or a schema issue can never affect
+        the trading loop.
+        """
+        if self.snapshotter is None:
+            return
+        try:
+            self.snapshotter.capture_due(
+                asset=asset,
+                market=market,
+                now=now,
+                params=params,
+                buffer=self.rtds.buffer(asset),
+                books=self.books,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("snapshots.capture_failed", asset=asset, error=repr(exc))
 
     def _load_open_positions(self) -> None:
         for row in self.db.open_positions():
@@ -225,6 +250,9 @@ class StrategyEngine:
             if market is None:
                 self._publish(asset, {"status": "no_window"})
                 continue
+            # Read-only calibration snapshot: runs before any entry/filter
+            # branch so warming-up and stale-feed states are captured too.
+            self._capture_snapshot(asset, market, now, params)
             if market.price_to_beat is not None:
                 # WindowManager can fill a late or prev-final p0 while RTDS is
                 # in a gap; persist it before the feed-staleness checks.

@@ -102,6 +102,13 @@ class AppSettings(BaseSettings):
     recording_retention_days: int = 14
     recording_queue_size: int = 50_000
 
+    # Read-only fixed-checkpoint snapshots for offline fair calibration.
+    # They only write the window_snapshots table and never feed back into
+    # trading decisions.
+    snapshot_enabled: bool = True
+    snapshot_checkpoints: str = "60,120,180,210,240,270"
+    snapshot_grace_s: float = 10.0
+
     data_dir: str = str(ROOT / "data")
     log_level: str = "INFO"
 
@@ -117,6 +124,18 @@ class AppSettings(BaseSettings):
     @property
     def assets_list(self) -> list[str]:
         return [a.strip().upper() for a in self.assets.split(",") if a.strip()]
+
+    @property
+    def snapshot_checkpoint_list(self) -> list[int]:
+        values: list[int] = []
+        for part in str(self.snapshot_checkpoints or "").split(","):
+            try:
+                value = int(float(part.strip()))
+            except (TypeError, ValueError):
+                continue
+            if 0 < value < 300:
+                values.append(value)
+        return sorted(set(values)) or [60, 120, 180, 210, 240, 270]
 
     @property
     def db_path(self) -> Path:
@@ -252,6 +271,13 @@ def _toml_settings() -> dict[str, Any]:
         "recording_gzip": r.get("GZIP", True),
         "recording_retention_days": r.get("RETENTION_DAYS", 14),
         "recording_queue_size": r.get("QUEUE_SIZE", 50_000),
+        "snapshot_enabled": r.get(
+            "SNAPSHOT_ENABLED", r.get("SNAPSHOTS", True)
+        ),
+        "snapshot_checkpoints": r.get(
+            "SNAPSHOT_CHECKPOINTS", "60,120,180,210,240,270"
+        ),
+        "snapshot_grace_s": r.get("SNAPSHOT_GRACE_S", 10.0),
         "data_dir": str(ROOT / "data"),
     }
 

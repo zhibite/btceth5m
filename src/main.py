@@ -27,6 +27,7 @@ from src.market.gamma import GammaClient
 from src.market.window_manager import WindowManager
 from src.persistence.db import Database
 from src.recording.recorder import Recorder
+from src.recording.snapshots import WindowSnapshotter
 from src.strategy.engine import StrategyEngine
 from src.strategy.risk import KillSwitch, RiskManager
 from src.web.app import app as web_app
@@ -51,7 +52,8 @@ class AppState:
     engine: StrategyEngine
     latency: LatencyTracker
     recorder: Any
-    started_at: float
+    snapshotter: Any = None
+    started_at: float = 0.0
 
 
 class _WebServer(uvicorn.Server):
@@ -169,6 +171,17 @@ async def main() -> None:
     live = LiveBroker(settings) if settings.live_enabled else None
     router = BrokerRouter(settings, paper, live, runtime)
     maker_shadow = MakerShadow(db)
+    snapshotter = None
+    if settings.snapshot_enabled:
+        try:
+            snapshotter = WindowSnapshotter(
+                db,
+                settings.snapshot_checkpoint_list,
+                grace_s=settings.snapshot_grace_s,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.error("snapshots.init_failed", error=repr(exc))
+            snapshotter = None
     engine = StrategyEngine(
         settings=settings,
         runtime=runtime,
@@ -182,6 +195,7 @@ async def main() -> None:
         router=router,
         latency=latency,
         maker_shadow=maker_shadow,
+        snapshotter=snapshotter,
     )
     async def _on_window(asset: str, market: Any) -> None:
         # Record discovery before the engine touches the market object, then
@@ -207,6 +221,7 @@ async def main() -> None:
         engine=engine,
         latency=latency,
         recorder=recorder,
+        snapshotter=snapshotter,
         started_at=time.time(),
     )
 
@@ -237,6 +252,7 @@ async def main() -> None:
         live_enabled=settings.live_enabled,
         db=str(settings.db_path),
         recording=str(settings.recording_path) if recorder is not None else None,
+        snapshots=snapshotter.health() if snapshotter is not None else None,
         daily_loss_limit_global=runtime.params.daily_loss_limit_usd,
         daily_loss_limit_by_asset={
             asset: runtime.params_for(asset).daily_loss_limit_usd

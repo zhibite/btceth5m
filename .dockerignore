@@ -6,6 +6,8 @@ __pycache__
 *.pyc
 data
 research
+!src/research
+!src/research/**
 docs
 tests
 .pytest_cache

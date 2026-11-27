@@ -1,4 +1,4 @@
-from src.config import RuntimeConfig, StrategyParams
+from src.config import AppSettings, RuntimeConfig, StrategyParams
 
 
 class _FakeDB:
@@ -42,6 +42,16 @@ def test_runtime_config_ignores_unknown_keys():
     runtime = RuntimeConfig(db)
     runtime.update({"not_a_field": 123})
     assert runtime.params.min_edge > 0
+
+
+def test_snapshot_checkpoint_parsing():
+    settings = AppSettings(
+        snapshot_checkpoints="60, 180, abc, 400, 180",
+    )
+    assert settings.snapshot_checkpoint_list == [60, 180]
+
+    empty = AppSettings(snapshot_checkpoints="")
+    assert empty.snapshot_checkpoint_list == [60, 120, 180, 210, 240, 270]
 
 
 def test_trading_mode_is_validated_and_persisted():

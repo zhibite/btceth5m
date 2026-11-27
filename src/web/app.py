@@ -277,6 +277,11 @@ async def api_status(_: None = Depends(require_read)) -> dict:
                 if getattr(state, "recorder", None) is not None
                 else None
             ),
+            "snapshots": (
+                state.snapshotter.health()
+                if getattr(state, "snapshotter", None) is not None
+                else None
+            ),
             # The portfolio guard uses the global value; per-asset overrides
             # do NOT raise it. Surface both so a 100/20 mismatch is visible.
             "risk_limits": {
