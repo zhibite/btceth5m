@@ -51,7 +51,13 @@ def _client(tmp_path, live_available=False):
     db = Database(tmp_path / "web.db")
     runtime = RuntimeConfig(
         _FakeDB(),
-        asset_defaults={"BTC": {"min_fair": 0.65, "entry_min_rel_s": 180}},
+        asset_defaults={
+            "BTC": {
+                "min_fair": 0.65,
+                "entry_min_rel_s": 180,
+                "taker_fee_rate": 0.05,
+            }
+        },
     )
     state = SimpleNamespace(
         settings=SimpleNamespace(assets_list=["BTC", "ETH"]),
@@ -192,18 +198,21 @@ def test_config_assets_returns_one_card_per_asset(tmp_path):
     assert [card["asset"] for card in body["cards"]] == ["BTC", "ETH"]
     assert body["live_available"] is False
     assert body["live_lock_reason"] == "live_disabled"
-    assert "taker_fee_rate" in body["common_fields"]
+    assert "taker_fee_rate" not in body["common_fields"]
+    assert "taker_fee_rate" in body["per_asset_fields"]
     assert "min_edge" in body["per_asset_fields"]
     assert "min_edge" not in body["common_fields"]
-    assert body["common_params"]["taker_fee_rate"] == 0.07
+    assert body["common_params"]["taker_fee_rate"] == 0.01
     btc = body["cards"][0]
     assert btc["source"] == "asset_default"
     assert btc["overridden"] is False
     assert btc["params"]["trading_mode"] == "paper"
+    assert btc["params"]["taker_fee_rate"] == 0.05
     assert btc["configured_mode"] == "paper"
     assert btc["effective_mode"] == "paper"
     eth = body["cards"][1]
     assert eth["source"] == "global"
+    assert eth["params"]["taker_fee_rate"] == 0.01
     assert eth["params"]["entry_min_rel_s"] != 180
 
 
@@ -214,21 +223,29 @@ def test_common_config_update_applies_to_every_asset(tmp_path):
         json={"asset": "BTC", "params": {"min_edge": 0.11}},
     )
 
-    r = client.put("/api/config", json={"params": {"taker_fee_rate": 0.05}})
+    r = client.put("/api/config", json={"params": {"max_stale_book_s": 2.0}})
     assert r.status_code == 200
     body = r.json()
-    assert body["common_params"]["taker_fee_rate"] == 0.05
-    assert runtime.params_for("BTC").taker_fee_rate == 0.05
-    assert runtime.params_for("ETH").taker_fee_rate == 0.05
+    assert body["common_params"]["max_stale_book_s"] == 2.0
+    assert runtime.params_for("BTC").max_stale_book_s == 2.0
+    assert runtime.params_for("ETH").max_stale_book_s == 2.0
     assert runtime.params_for("BTC").min_edge == 0.11
 
     # A common field cannot be overridden per asset.
     client.put(
         "/api/config",
-        json={"asset": "BTC", "params": {"taker_fee_rate": 0.09}},
+        json={"asset": "BTC", "params": {"max_stale_book_s": 9.0}},
     )
-    assert runtime.params_for("BTC").taker_fee_rate == 0.05
-    assert runtime.params_for("ETH").taker_fee_rate == 0.05
+    assert runtime.params_for("BTC").max_stale_book_s == 2.0
+    assert runtime.params_for("ETH").max_stale_book_s == 2.0
+
+    # taker_fee_rate is now per-asset.
+    client.put(
+        "/api/config",
+        json={"asset": "BTC", "params": {"taker_fee_rate": 0.06}},
+    )
+    assert runtime.params_for("BTC").taker_fee_rate == 0.06
+    assert runtime.params_for("ETH").taker_fee_rate == 0.01
 
 
 def test_reset_common_keeps_per_asset_overrides(tmp_path):
@@ -239,16 +256,20 @@ def test_reset_common_keeps_per_asset_overrides(tmp_path):
     )
     client.put(
         "/api/config",
-        json={"params": {"taker_fee_rate": 0.05, "min_edge": 0.09}},
+        json={"params": {"max_stale_book_s": 2.0, "min_edge": 0.09}},
     )
 
     r = client.post("/api/config/reset", json={"scope": "common"})
     assert r.status_code == 200
-    default_fee = runtime._defaults.taker_fee_rate
-    assert runtime.params.taker_fee_rate == default_fee
+    assert (
+        runtime.params.max_stale_book_s
+        == runtime._defaults.max_stale_book_s
+    )
     assert runtime.params.min_edge == 0.09
     assert runtime.params_for("BTC").min_edge == 0.11
-    assert runtime.params_for("BTC").taker_fee_rate == default_fee
+    # Per-asset fee schedule survives a common reset.
+    assert runtime.params_for("BTC").taker_fee_rate == 0.05
+    assert runtime.params_for("ETH").taker_fee_rate == 0.01
 
 
 def test_live_mode_can_be_saved_but_stays_paper_while_locked(tmp_path):

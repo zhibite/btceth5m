@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 from src.config import RuntimeConfig, StrategyParams, get_asset_strategy_defaults
@@ -70,6 +71,7 @@ def test_shipped_btc_defaults_are_loaded_from_toml():
     assert btc["model_buffer"] == 0.05
     assert btc["min_fair"] == 0.65
     assert btc["min_entry_price"] == 0.55
+    assert btc["taker_fee_rate"] == 0.05
     assert "ETH" not in get_asset_strategy_defaults()
 
 
@@ -108,13 +110,16 @@ def test_common_fields_always_follow_global_with_asset_override():
     runtime = RuntimeConfig(db)
     runtime.update({"min_edge": 0.12}, asset="BTC")
 
-    # taker_fee_rate is a common field: a per-asset update is ignored.
-    runtime.update({"taker_fee_rate": 0.09}, asset="BTC")
-    assert runtime.params_for("BTC").taker_fee_rate == runtime.params.taker_fee_rate
+    # max_stale_book_s is a common field: a per-asset update is ignored.
+    runtime.update({"max_stale_book_s": 9.0}, asset="BTC")
+    assert (
+        runtime.params_for("BTC").max_stale_book_s
+        == runtime.params.max_stale_book_s
+    )
 
-    runtime.update({"taker_fee_rate": 0.05})
-    assert runtime.params_for("BTC").taker_fee_rate == 0.05
-    assert runtime.params_for("ETH").taker_fee_rate == 0.05
+    runtime.update({"max_stale_book_s": 2.0})
+    assert runtime.params_for("BTC").max_stale_book_s == 2.0
+    assert runtime.params_for("ETH").max_stale_book_s == 2.0
     # The per-asset field is still independent.
     assert runtime.params_for("BTC").min_edge == 0.12
     assert runtime.params_for("ETH").min_edge == runtime.params.min_edge
@@ -123,7 +128,7 @@ def test_common_fields_always_follow_global_with_asset_override():
 def test_common_only_asset_patch_does_not_create_override():
     db = _FakeDB()
     runtime = RuntimeConfig(db)
-    runtime.update({"taker_fee_rate": 0.05}, asset="BTC")
+    runtime.update({"max_stale_book_s": 2.0}, asset="BTC")
     assert not runtime.has_override("BTC")
 
 
@@ -134,11 +139,14 @@ def test_stale_common_value_in_asset_snapshot_is_ignored():
 
     # Simulate a snapshot written before the common/per-asset split.
     snapshot = runtime.asset_params["BTC"].model_dump()
-    snapshot["taker_fee_rate"] = 0.15
+    snapshot["max_stale_book_s"] = 15.0
     runtime.asset_params["BTC"] = StrategyParams.model_validate(snapshot)
 
-    assert runtime.params_for("BTC").taker_fee_rate == runtime.params.taker_fee_rate
-    assert runtime.params_for("BTC").taker_fee_rate != 0.15
+    assert (
+        runtime.params_for("BTC").max_stale_book_s
+        == runtime.params.max_stale_book_s
+    )
+    assert runtime.params_for("BTC").max_stale_book_s != 15.0
 
 
 def test_reset_common_keeps_asset_overrides_and_other_global_values():
@@ -147,12 +155,46 @@ def test_reset_common_keeps_asset_overrides_and_other_global_values():
     defaults = runtime._defaults
 
     runtime.update({"min_edge": 0.12}, asset="BTC")
-    runtime.update({"taker_fee_rate": 0.05, "min_edge": 0.09})
+    runtime.update({"max_stale_book_s": 2.0, "min_edge": 0.09})
     runtime.reset_common()
 
-    assert runtime.params.taker_fee_rate == defaults.taker_fee_rate
+    assert runtime.params.max_stale_book_s == defaults.max_stale_book_s
     assert runtime.params.min_edge == 0.09
     assert runtime.params_for("BTC").min_edge == 0.12
+
+
+def test_fee_schedule_is_per_asset():
+    runtime = RuntimeConfig(_FakeDB())
+    assert runtime.params_for("BTC").taker_fee_rate == 0.05
+    assert runtime.params_for("ETH").taker_fee_rate == 0.01
+    assert runtime.params_for("SOL").taker_fee_rate == 0.01
+
+    runtime.update({"taker_fee_rate": 0.02}, asset="ETH")
+    assert runtime.params_for("ETH").taker_fee_rate == 0.02
+    assert runtime.params_for("BTC").taker_fee_rate == 0.05
+
+
+def test_old_flat_fee_is_migrated_per_asset():
+    db = _FakeDB()
+    old = StrategyParams().model_dump()
+    old["taker_fee_rate"] = 0.07
+    db.data[RuntimeConfig.ASSET_KEY] = json.dumps(
+        {"BTC": old, "ETH": {**old, "min_edge": 0.20}}
+    )
+    db.data[RuntimeConfig.KEY] = StrategyParams(
+        taker_fee_rate=0.07
+    ).model_dump_json()
+
+    runtime = RuntimeConfig(db)
+    assert runtime.params.taker_fee_rate == 0.01
+    assert runtime.params_for("BTC").taker_fee_rate == 0.05
+    assert runtime.params_for("ETH").taker_fee_rate == 0.01
+
+    # The migration is persisted, so a restart stays on the new schedule.
+    reloaded = RuntimeConfig(db)
+    assert reloaded.params.taker_fee_rate == 0.01
+    assert reloaded.params_for("BTC").taker_fee_rate == 0.05
+    assert reloaded.params_for("ETH").taker_fee_rate == 0.01
 
 
 def test_tick_interval_uses_common_setting():

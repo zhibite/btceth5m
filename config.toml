@@ -11,15 +11,20 @@ WINDOW_SEC = 300
 TWAP_WINDOW_S = 60
 
 [FEED]
-RTDS_URL = "wss://ws-live-data.polymarket.com"
+# Legacy RTDS price topics were retired on 2026-11-30. PolyBolt replaces them.
+# It requires CLOB API credentials (API_KEY/SECRET/PASSPHRASE) and, for
+# Chainlink-served channels, CHAINLINK_API_KEY — set those in .env/Coolify,
+# never in this file.
+POLYBOLT_URL = "wss://ws-live-v2.polymarket.com/ws"
+PRICE_PROVIDER = "chainlink"
 CLOB_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 GAMMA_API = "https://gamma-api.polymarket.com"
 CLOB_API = "https://clob.polymarket.com"
 PRICE_BUFFER_S = 900
 RECONNECT_BASE_S = 1.0
 RECONNECT_MAX_S = 30.0
-# Enabled assets' raw Chainlink stream must produce data at least this often.
-# RTDS can keep a half-open socket alive for 20-100 minutes; the feed forces
+# Enabled assets' raw price stream must produce data at least this often.
+# The server can keep a half-open socket alive for minutes; the feed forces
 # a reconnect when this watchdog expires.
 RTDS_DATA_TIMEOUT_S = 30.0
 
@@ -69,9 +74,9 @@ PAPER_TRADING = true
 LIVE_ENABLED = false
 
 [STRATEGY]
-# Global defaults. Fields in src.config.COMMON_PARAM_FIELDS (fee, sigma,
-# engine tick, signal logging, book freshness, min order size, maker shadow)
-# are always read from this table, even when an asset has its own override.
+# Global defaults. Fields in src.config.COMMON_PARAM_FIELDS (sigma, engine
+# tick, signal logging, book freshness, min order size, maker shadow) are
+# always read from this table, even when an asset has its own override.
 # Most are edited in the shared "通用设置" card; the MAKER_* fields below are
 # config.toml-only (not rendered on the config page).
 # Entry requires: fair - executable_ask - fee >= MIN_EDGE + MODEL_BUFFER
@@ -93,7 +98,10 @@ MAX_SPREAD = 0.03
 MAX_STALE_BOOK_S = 3.0
 MIN_ASK_SHARES = 5.0
 MIN_ORDER_SHARES = 5.0
-TAKER_FEE_RATE = 0.07
+# 2026-12-01 official taker fee schedule: BTC 0.05, every other coin 0.01.
+# This is a per-asset field (BTC override below); the global value is the
+# fallback for ETH/BNB/SOL/XRP/DOGE/HYPE. fee = rate * p * (1-p) per share.
+TAKER_FEE_RATE = 0.01
 SIGMA_LOOKBACK_S = 600
 MIN_SIGMA_SAMPLES = 120
 ENGINE_TICK_S = 0.5
@@ -111,6 +119,7 @@ MAKER_CHASE_BID = true
 # current global value; the dashboard can still save a per-asset override on
 # top of these (stored in SQLite). Only per-coin fields belong here: common
 # fields (see COMMON_PARAM_FIELDS) are ignored in a per-asset table.
+# TAKER_FEE_RATE is per-coin as of 2026-12-01: BTC 0.05, others 0.01.
 [STRATEGY.BTC]
 # Paper results (Berlin 29 + Dublin 14 settled positions, 2026-11-06):
 # all live entries were at rel 60-120s, while the backtest's edge lives at
@@ -124,10 +133,13 @@ MODEL_BUFFER = 0.05
 # won 10%. Both are independently tunable from the config page.
 MIN_FAIR = 0.65
 MIN_ENTRY_PRICE = 0.55
+# 2026-12-01 official BTC taker rate. ETH and the other coins inherit the
+# global 0.01 unless a per-coin override says otherwise.
+TAKER_FEE_RATE = 0.05
 
 # New coins are wired but start disabled: enable each one on /config after
-# checking that its book is deep enough and that RTDS is delivering prints.
-# A disabled coin keeps RTDS + Gamma discovery, but the CLOB order-book
+# checking that its book is deep enough and that PolyBolt is delivering prints.
+# A disabled coin keeps PolyBolt + Gamma discovery, but the CLOB order-book
 # subscription is dropped, which is the expensive part of the WS load.
 [STRATEGY.BNB]
 TRADING_ENABLED = false

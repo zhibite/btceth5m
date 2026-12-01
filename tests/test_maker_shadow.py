@@ -18,6 +18,9 @@ def _params(**overrides) -> StrategyParams:
         "maker_buffer": 0.01,
         "maker_fallback_rel_s": 250,
         "maker_chase_bid": False,
+        # Historical fee used by the deterministic fallback expectations;
+        # the live per-asset schedule is tested in test_asset_config.
+        "taker_fee_rate": 0.07,
     }
     data.update(overrides)
     return StrategyParams(**data)

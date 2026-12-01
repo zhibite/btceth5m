@@ -33,7 +33,7 @@ const GROUPS = [
   {
     title: "模型与执行",
     fields: [
-      { key: "taker_fee_rate", label: "Taker 费率", help: "官方 crypto 费率 0.07；fee = rate × p × (1−p)。", step: 0.01 },
+      { key: "taker_fee_rate", label: "Taker 费率", help: "按币种设置：BTC 0.05，其他币 0.01；fee = rate × p × (1−p)。", step: 0.01 },
       { key: "sigma_lookback_s", label: "σ 回看窗口", help: "用最近多少秒的 1s 收益估计波动率。", step: 30, unit: "秒" },
       { key: "min_sigma_samples", label: "σ 最少样本", help: "不足时显示预热中，不入场。", step: 10, unit: "个" },
       { key: "engine_tick_s", label: "引擎评估间隔", help: "每多少秒评估一次。", step: 0.1, unit: "秒" },

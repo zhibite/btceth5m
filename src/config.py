@@ -9,6 +9,7 @@ written to config.toml or returned by the dashboard API.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tomllib
 from functools import lru_cache
@@ -19,8 +20,16 @@ from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+log = logging.getLogger(__name__)
+
 ROOT = Path(__file__).resolve().parent.parent
 _TOML_PATH = ROOT / "config.toml"
+
+# 2026-12-01 fee schedule: BTC 0.05, every other coin 0.01. Stored asset
+# snapshots that still carry the old 0.07 global default are migrated once at
+# startup (see RuntimeConfig._migrate_fee_schedule).
+OLD_TAKER_FEE_RATE = 0.07
+NEW_DEFAULT_TAKER_FEE_RATE = 0.01
 
 
 @lru_cache(maxsize=1)
@@ -70,14 +79,18 @@ class AppSettings(BaseSettings):
     window_sec: int = 300
     twap_window_s: int = 60
 
+    # Legacy RTDS URL is kept for compatibility with old .env files but is no
+    # longer used: Polymarket retired the RTDS price topics on 2026-11-30.
     rtds_url: str = "wss://ws-live-data.polymarket.com"
+    polybolt_url: str = "wss://ws-live-v2.polymarket.com/ws"
+    price_provider: str = "chainlink"
     clob_ws_url: str = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
     gamma_api: str = "https://gamma-api.polymarket.com"
     clob_api: str = "https://clob.polymarket.com"
     price_buffer_s: int = 900
     reconnect_base_s: float = 1.0
     reconnect_max_s: float = 30.0
-    # Force a reconnect when an enabled asset's raw RTDS stream goes silent.
+    # Force a reconnect when an enabled asset's raw price stream goes silent.
     # The server can keep a half-open socket alive for 20-100 minutes.
     rtds_data_timeout_s: float = 30.0
 
@@ -112,10 +125,14 @@ class AppSettings(BaseSettings):
     data_dir: str = str(ROOT / "data")
     log_level: str = "INFO"
 
-    # Live CLOB credentials (never exposed by the API).
+    # CLOB API credentials. Used both for live trading and PolyBolt auth;
+    # never exposed by the API or written to logs.
     api_key: str = ""
     api_secret: str = ""
     api_passphrase: str = ""
+    # Chainlink Data Streams "Username" credential, required by PolyBolt's
+    # Chainlink price/TWAP channels.
+    chainlink_api_key: str = ""
     wallet_private_key: str = ""
     wallet_address: str = ""
     funder_address: str = ""
@@ -185,7 +202,9 @@ class StrategyParams(BaseModel):
     max_stale_book_s: float = Field(3.0, ge=0.1, le=60.0)
     min_ask_shares: float = Field(5.0, ge=0.0)
     min_order_shares: float = Field(5.0, ge=0.0)
-    taker_fee_rate: float = Field(0.07, ge=0.0, le=0.2)
+    # 2026-12-01 official schedule: BTC 0.05, other coins 0.01. This is
+    # per-asset; the global value is the fallback for non-BTC coins.
+    taker_fee_rate: float = Field(0.01, ge=0.0, le=0.2)
     sigma_lookback_s: int = Field(600, ge=60, le=3600)
     min_sigma_samples: int = Field(120, ge=30, le=3000)
     engine_tick_s: float = Field(0.5, ge=0.1, le=60.0)
@@ -216,7 +235,6 @@ class StrategyParams(BaseModel):
 COMMON_PARAM_FIELDS: tuple[str, ...] = (
     "max_stale_book_s",
     "min_order_shares",
-    "taker_fee_rate",
     "sigma_lookback_s",
     "min_sigma_samples",
     "engine_tick_s",
@@ -245,6 +263,10 @@ def _toml_settings() -> dict[str, Any]:
         "window_sec": g.get("WINDOW_SEC", 300),
         "twap_window_s": g.get("TWAP_WINDOW_S", 60),
         "rtds_url": f.get("RTDS_URL", "wss://ws-live-data.polymarket.com"),
+        "polybolt_url": f.get(
+            "POLYBOLT_URL", "wss://ws-live-v2.polymarket.com/ws"
+        ),
+        "price_provider": f.get("PRICE_PROVIDER", "chainlink"),
         "clob_ws_url": f.get(
             "CLOB_WS_URL",
             "wss://ws-subscriptions-clob.polymarket.com/ws/market",
@@ -382,6 +404,43 @@ class RuntimeConfig:
                     )
             except Exception:  # noqa: BLE001
                 self.asset_params = {}
+        self._migrate_fee_schedule()
+
+    def _migrate_fee_schedule(self) -> None:
+        """Move stored snapshots from the old 0.07 fee to the new schedule.
+
+        The 2026-12-01 schedule is BTC 0.05 and every other coin 0.01. This is
+        intentionally narrow: only values still equal to the old global
+        default are rewritten, so a deliberately customized fee is preserved.
+        """
+        changed_global = False
+        if abs(float(self.params.taker_fee_rate) - OLD_TAKER_FEE_RATE) < 1e-9:
+            self.params = self.params.model_copy(
+                update={"taker_fee_rate": NEW_DEFAULT_TAKER_FEE_RATE}
+            )
+            changed_global = True
+        changed_assets = False
+        for asset, params in list(self.asset_params.items()):
+            if abs(float(params.taker_fee_rate) - OLD_TAKER_FEE_RATE) >= 1e-9:
+                continue
+            extra = self.asset_defaults.get(asset, {})
+            desired = float(
+                extra.get("taker_fee_rate", self.params.taker_fee_rate)
+            )
+            self.asset_params[asset] = params.model_copy(
+                update={"taker_fee_rate": desired}
+            )
+            changed_assets = True
+        if changed_global and self._db is not None:
+            self._db.set_setting(self.KEY, self.params.model_dump_json())
+        if changed_assets:
+            self._save_assets()
+        if changed_global or changed_assets:
+            log.info(
+                "fee_schedule.migrated",
+                global_rate=self.params.taker_fee_rate,
+                assets=sorted(self.asset_params),
+            )
 
     def _load(self, key: str, default: StrategyParams) -> StrategyParams:
         raw = self._db.get_setting(key) if self._db is not None else None

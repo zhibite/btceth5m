@@ -155,7 +155,7 @@ async def main() -> None:
     enabled_assets = runtime.enabled_assets(settings.assets_list)
     rtds = RtdsFeed(
         settings.assets_list,
-        settings.rtds_url,
+        settings.polybolt_url,
         buffer_s=settings.price_buffer_s,
         reconnect_base_s=settings.reconnect_base_s,
         reconnect_max_s=settings.reconnect_max_s,
@@ -163,9 +163,14 @@ async def main() -> None:
         on_message=recorder.record_rtds if recorder is not None else None,
         twap_topic=bool(recorder is not None and settings.recording_twap),
         data_timeout_s=settings.rtds_data_timeout_s,
-        # Disabled coins still get RTDS prices for display/recording, but a
-        # quiet disabled symbol must not force the shared socket to reconnect.
+        # Disabled coins still get prices for display/recording, but a quiet
+        # disabled symbol must not force a reconnect.
         watch_assets=enabled_assets,
+        api_key=settings.api_key,
+        api_secret=settings.api_secret,
+        api_passphrase=settings.api_passphrase,
+        chainlink_api_key=settings.chainlink_api_key,
+        provider=settings.price_provider,
     )
     paper = PaperBroker(db, runtime)
     live = LiveBroker(settings) if settings.live_enabled else None
@@ -251,6 +256,13 @@ async def main() -> None:
         live_lock_reason=router.live_lock_reason,
         live_enabled=settings.live_enabled,
         db=str(settings.db_path),
+        polybolt_url=settings.polybolt_url,
+        polybolt_auth=bool(
+            settings.api_key
+            and settings.api_secret
+            and settings.api_passphrase
+        ),
+        chainlink_key=bool(settings.chainlink_api_key),
         recording=str(settings.recording_path) if recorder is not None else None,
         snapshots=snapshotter.health() if snapshotter is not None else None,
         daily_loss_limit_global=runtime.params.daily_loss_limit_usd,

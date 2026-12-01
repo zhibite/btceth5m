@@ -1,10 +1,17 @@
-"""Live Chainlink price feed from Polymarket RTDS.
+"""Live Chainlink price feed from Polymarket PolyBolt.
 
-One multiplexed WebSocket subscribes to every configured asset for the raw
-Chainlink print and, optionally, the official 60s TWAP. RTDS accepts a list
-of subscriptions on a single connection, so seven coins use one socket
-instead of seven; messages are routed to the right price buffer by
-``payload.symbol``.
+The legacy RTDS price topics were retired on 2026-11-30. PolyBolt replaces
+them at ``wss://ws-live-v2.polymarket.com/ws``:
+
+  * every price channel needs CLOB API credentials in an ``auth`` frame;
+  * Chainlink-served channels also need a Chainlink Data Streams key;
+  * raw spot is ``price.crypto`` with ``provider=chainlink``;
+  * the 60s TWAP is ``price.crypto.twap`` with ``window_seconds=60``.
+
+One WebSocket is opened per asset, as in the final RTDS implementation. That
+keeps the watchdog and reconnect logic isolated per symbol. Messages are
+normalized back into the legacy RTDS shape before they reach the recorder, so
+the existing ``rtds_*.jsonl`` files and replay scripts keep working.
 
 Buffer methods used by the strategy:
   * latest_price()
@@ -28,8 +35,9 @@ from src.infra.logging import get_logger
 
 log = get_logger(__name__)
 
-# RTDS symbol filters. Unknown assets fall back to "<asset>/usd" so adding a
-# new coin is a one-line change here (or none, if the convention holds).
+# Legacy RTDS symbols. Still used for the normalized recorder payload and for
+# the replay/test helpers; the live PolyBolt subscription uses the no-slash
+# symbols below.
 SYMBOLS = {
     "BTC": "btc/usd",
     "ETH": "eth/usd",
@@ -40,10 +48,26 @@ SYMBOLS = {
     "HYPE": "hype/usd",
 }
 
+# PolyBolt symbols: lowercase, no slash, USD quoted.
+POLYBOLT_SYMBOLS = {
+    "BTC": "btcusd",
+    "ETH": "ethusd",
+    "BNB": "bnbusd",
+    "SOL": "solusd",
+    "XRP": "xrpusd",
+    "DOGE": "dogeusd",
+    "HYPE": "hypeusd",
+}
+
 
 def symbol_for(asset: str) -> str:
     key = str(asset).upper()
     return SYMBOLS.get(key, f"{key.lower()}/usd")
+
+
+def polybolt_symbol_for(asset: str) -> str:
+    key = str(asset).upper()
+    return POLYBOLT_SYMBOLS.get(key, f"{key.lower()}usd")
 
 
 class PriceBuffer:
@@ -126,12 +150,13 @@ class PriceBuffer:
 
 
 class RtdsFeed:
+    # Legacy topic names retained for recorder/replay compatibility.
     TOPIC = "crypto_prices_chainlink"
     TWAP_TOPIC = "crypto_prices_twap_sixty"
-    # On subscribe the server also sends a 60-point raw-price backfill under
-    # the shorter topic. Accept it so a reconnect refills sigma quickly; it is
-    # the same Chainlink series as TOPIC, not the TWAP.
     BACKFILL_TOPICS = frozenset({"crypto_prices"})
+    # PolyBolt channels.
+    CHANNEL_RAW = "price.crypto"
+    CHANNEL_TWAP = "price.crypto.twap"
 
     def __init__(
         self,
@@ -145,23 +170,36 @@ class RtdsFeed:
         twap_topic: bool = False,
         data_timeout_s: float = 30.0,
         watch_assets: list[str] | None = None,
+        *,
+        api_key: str = "",
+        api_secret: str = "",
+        api_passphrase: str = "",
+        chainlink_api_key: str = "",
+        provider: str = "chainlink",
     ) -> None:
         self.assets = [a.upper() for a in assets]
         self.url = url
         self.latency = latency
         # Optional recorder tap: called with (asset, recv_ts, raw_message)
-        # for every parsed RTDS message, before it reaches the price buffer.
+        # for every normalized message, before it reaches the price buffer.
         self.on_message = on_message
         self.twap_topic = bool(twap_topic)
-        # A half-open RTDS socket can stay "connected" for 20-100 minutes
-        # while sending nothing. Watchdog the raw Chainlink stream (TWAP-only
-        # traffic is not enough for the strategy) and reconnect on silence.
+        # A half-open socket can stay "connected" while sending nothing.
         self.data_timeout_s = max(5.0, float(data_timeout_s))
         self.last_raw_ts = {a: 0.0 for a in self.assets}
         self.reconnect_base_s = float(reconnect_base_s)
         self.reconnect_max_s = float(reconnect_max_s)
-        self.symbols = {a: symbol_for(a) for a in self.assets}
+        self.api_key = str(api_key or "")
+        self.api_secret = str(api_secret or "")
+        self.api_passphrase = str(api_passphrase or "")
+        self.chainlink_api_key = str(chainlink_api_key or "")
+        self.provider = str(provider or "chainlink").lower()
+        self.symbols = {a: polybolt_symbol_for(a) for a in self.assets}
+        # Legacy symbols are only for the normalized recorder/test stream.
         self._asset_by_symbol = {
+            symbol_for(a).lower(): a for a in self.assets
+        }
+        self._asset_by_polybolt_symbol = {
             symbol.lower(): asset for asset, symbol in self.symbols.items()
         }
         self.buffers = {a: PriceBuffer(buffer_s) for a in self.assets}
@@ -173,6 +211,7 @@ class RtdsFeed:
         self.last_error = {a: "" for a in self.assets}
         self.messages = {a: 0 for a in self.assets}
         self.last_msg_ts = {a: 0.0 for a in self.assets}
+        self.last_source = {a: "" for a in self.assets}
         self.reconnects = 0
         self._running = False
         self._tasks: list[asyncio.Task] = []
@@ -185,18 +224,48 @@ class RtdsFeed:
         clean = [str(a).upper() for a in assets]
         self.watch_assets = [a for a in clean if a in self.buffers]
 
+    @property
+    def auth_configured(self) -> bool:
+        return bool(
+            self.api_key and self.api_secret and self.api_passphrase
+        )
+
+    @property
+    def chainlink_configured(self) -> bool:
+        return bool(self.chainlink_api_key)
+
+    def _config_error(self) -> str:
+        if not self.auth_configured:
+            return (
+                "PolyBolt CLOB credentials missing "
+                "(API_KEY / API_SECRET / API_PASSPHRASE)"
+            )
+        if self.provider == "chainlink" and not self.chainlink_configured:
+            return "PolyBolt Chainlink API key missing (CHAINLINK_API_KEY)"
+        if self.twap_topic and not self.chainlink_configured:
+            return "PolyBolt TWAP requires CHAINLINK_API_KEY"
+        return ""
+
     def start(self) -> None:
+        reason = self._config_error()
+        if reason:
+            for asset in self.assets:
+                self.last_error[asset] = reason
+            log.error("polybolt.config_error", error=reason)
+            return
         self._running = True
         self._tasks = [
             asyncio.create_task(self._run_asset(asset), name=f"rtds-{asset}")
             for asset in self.assets
         ]
         log.info(
-            "rtds.started",
+            "polybolt.started",
             assets=self.assets,
             symbols=list(self.symbols.values()),
             connections=len(self._tasks),
             url=self.url,
+            provider=self.provider,
+            chainlink_key=bool(self.chainlink_api_key),
         )
 
     async def stop(self) -> None:
@@ -227,6 +296,11 @@ class RtdsFeed:
                 "raw_age_s": (now - last_raw) if last_raw and watched else None,
                 "data_timeout_s": self.data_timeout_s,
                 "watched": watched,
+                "provider": self.provider,
+                "symbol": self.symbols.get(asset, ""),
+                "last_source": self.last_source.get(asset, ""),
+                "auth_configured": self.auth_configured,
+                "chainlink_configured": self.chainlink_configured,
                 **self.buffers[asset].health(),
             }
         return out
@@ -244,41 +318,87 @@ class RtdsFeed:
         """Watched assets whose raw Chainlink stream has gone silent."""
         return [a for a in self.watch_assets if self._raw_stale(a, now)]
 
-    # ── subscription ─────────────────────────────────────────────────────
+    # ── subscription / authentication ────────────────────────────────────
     def subscriptions(self, asset: str | None = None) -> list[dict]:
-        """Subscriptions for one asset, or the combined list for tests/docs.
-
-        RTDS only pushes live ``crypto_prices_chainlink`` for the first symbol
-        on a shared socket, so the real connections are one per asset; the
-        combined list is still useful for documentation and tests.
-        """
-        topics = [self.TOPIC]
-        if self.twap_topic:
-            topics.append(self.TWAP_TOPIC)
+        """PolyBolt channel/filter subscriptions for one asset or all assets."""
         targets = [str(asset).upper()] if asset else self.assets
-        return [
-            {
-                "topic": topic,
-                "type": "update",
-                "filters": json.dumps(
-                    {"symbol": self.symbols[target]}, separators=(",", ":")
-                ),
-            }
-            for target in targets
-            for topic in topics
-        ]
+        out: list[dict] = []
+        for target in targets:
+            symbol = self.symbols[target]
+            out.append(
+                {
+                    "channel": self.CHANNEL_RAW,
+                    "filter": {
+                        "symbol": symbol,
+                        "provider": self.provider,
+                    },
+                }
+            )
+            if self.twap_topic:
+                # TWAP is Chainlink-only on PolyBolt.
+                out.append(
+                    {
+                        "channel": self.CHANNEL_TWAP,
+                        "filter": {
+                            "symbol": symbol,
+                            "window_seconds": 60,
+                            "provider": "chainlink",
+                        },
+                    }
+                )
+        return out
 
-    async def _run_asset(self, asset: str) -> None:
-        """Keep one RTDS connection per asset alive.
+    def auth_frame(self, asset: str) -> dict:
+        frame = {
+            "op": "auth",
+            "rid": f"auth-{asset}",
+            "auth": {
+                "apiKey": self.api_key,
+                "secret": self.api_secret,
+                "passphrase": self.api_passphrase,
+            },
+        }
+        if self.chainlink_api_key:
+            frame["chainlink_api_key"] = self.chainlink_api_key
+        return frame
 
-        A single multiplexed socket only delivered live Chainlink updates for
-        the first symbol in production; per-asset sockets restore live data
-        for every coin and let the watchdog reconnect only the silent one.
-        """
-        subscription = {
-            "action": "subscribe",
+    def subscribe_frame(self, asset: str) -> dict:
+        return {
+            "op": "subscribe",
+            "rid": f"sub-{asset}",
             "subscriptions": self.subscriptions(asset),
         }
+
+    async def _wait_authed(
+        self, ws, asset: str, timeout_s: float = 10.0
+    ) -> None:
+        end = time.time() + max(1.0, float(timeout_s))
+        while self._running and time.time() < end:
+            try:
+                msg = await asyncio.wait_for(
+                    ws.recv(), timeout=max(0.1, end - time.time())
+                )
+            except asyncio.TimeoutError:
+                break
+            try:
+                data = json.loads(msg)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            op = data.get("op")
+            if op == "authed":
+                return
+            if op == "error":
+                code = str(data.get("code") or "")
+                self.last_error[asset] = f"polybolt auth error: {code}"
+                raise ConnectionError(f"polybolt auth error: {code}")
+            # Ignore pong / early acknowledgements.
+        raise ConnectionError("polybolt auth timeout")
+
+    async def _run_asset(self, asset: str) -> None:
+        """Keep one authenticated PolyBolt connection per asset alive."""
+        subscription = self.subscribe_frame(asset)
         delay = self.reconnect_base_s
         while self._running:
             try:
@@ -288,6 +408,8 @@ class RtdsFeed:
                     open_timeout=15,
                     close_timeout=5,
                 ) as ws:
+                    await ws.send(json.dumps(self.auth_frame(asset)))
+                    await self._wait_authed(ws, asset)
                     await ws.send(json.dumps(subscription))
                     self.connected[asset] = True
                     self.last_error[asset] = ""
@@ -295,28 +417,27 @@ class RtdsFeed:
                     # of the previous socket.
                     self.last_raw_ts[asset] = time.time()
                     delay = self.reconnect_base_s
-                    last_ping = 0.0
                     log.info(
-                        "rtds.connected",
+                        "polybolt.connected",
                         asset=asset,
                         symbol=self.symbols[asset],
                         subscriptions=len(subscription["subscriptions"]),
+                        provider=self.provider,
                         watched=asset in self.watch_assets,
                         data_timeout_s=self.data_timeout_s,
                     )
                     while self._running:
-                        if time.time() - last_ping >= 5.0:
-                            await ws.send("PING")
-                            last_ping = time.time()
                         try:
-                            msg = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                            msg = await asyncio.wait_for(
+                                ws.recv(), timeout=2.0
+                            )
                         except asyncio.TimeoutError:
                             msg = None
                         if msg is not None:
-                            self._handle(asset, msg, time.time())
+                            self._handle_polybolt(asset, msg, time.time())
                         if asset in self.watch_assets and self._raw_stale(asset):
                             raise ConnectionError(
-                                f"rtds raw data timeout: {asset} "
+                                f"polybolt raw data timeout: {asset} "
                                 f"(>{self.data_timeout_s:.0f}s)"
                             )
             except asyncio.CancelledError:
@@ -326,7 +447,7 @@ class RtdsFeed:
                 self.connected[asset] = False
                 self.last_error[asset] = repr(exc)
                 log.warning(
-                    "rtds.reconnect",
+                    "polybolt.reconnect",
                     asset=asset,
                     error=repr(exc),
                     delay_s=delay,
@@ -337,6 +458,166 @@ class RtdsFeed:
                 self.connected[asset] = False
 
     # ── message handling ─────────────────────────────────────────────────
+    def _handle_polybolt(
+        self, asset: str, msg, recv_ts: float | None = None
+    ) -> None:
+        """Route one PolyBolt frame, normalizing it for the legacy buffers."""
+        try:
+            data = json.loads(msg)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        recv_ts = float(recv_ts if recv_ts is not None else time.time())
+        op = data.get("op")
+        if op:
+            if op == "error":
+                code = str(data.get("code") or "")
+                self.last_error[asset] = f"polybolt error: {code}"
+                raise ConnectionError(f"polybolt error: {code}")
+            if op == "subscribed":
+                log.info(
+                    "polybolt.subscribed",
+                    asset=asset,
+                    channel=data.get("channel"),
+                    provider=data.get("provider"),
+                )
+            # authed/pong and other acknowledgements carry no price data.
+            return
+        channel = str(data.get("channel") or "")
+        if channel not in (self.CHANNEL_RAW, self.CHANNEL_TWAP):
+            return
+        payload = data.get("payload")
+        if not isinstance(payload, dict):
+            return
+        symbol = str(payload.get("symbol") or "").lower()
+        target = asset
+        if symbol:
+            mapped = self._asset_by_polybolt_symbol.get(symbol)
+            if mapped is None:
+                # A per-asset connection should only receive its own symbol.
+                return
+            target = mapped
+        source = str(payload.get("source") or "")
+        if source:
+            previous = self.last_source.get(target, "")
+            self.last_source[target] = source
+            if (
+                source.lower() != "chainlink"
+                and self.provider == "chainlink"
+                and source.lower() != previous.lower()
+            ):
+                log.warning(
+                    "polybolt.source", asset=target, source=source
+                )
+        dropped = data.get("dropped")
+        if dropped:
+            log.warning(
+                "polybolt.dropped",
+                asset=target,
+                channel=channel,
+                dropped=dropped,
+            )
+        if channel == self.CHANNEL_RAW:
+            self._ingest_polybolt_raw(target, data, payload, recv_ts)
+        else:
+            self._ingest_polybolt_twap(target, data, payload, recv_ts)
+
+    @staticmethod
+    def _polybolt_value(item: dict) -> Optional[float]:
+        value = item.get("full_accuracy_value")
+        if value is None:
+            value = item.get("value")
+        if value is None:
+            return None
+        try:
+            out = float(value)
+        except (TypeError, ValueError):
+            return None
+        return out if math.isfinite(out) else None
+
+    def _normalized_payload(
+        self, payload: dict, *, twap: bool
+    ) -> Optional[dict]:
+        """Convert a PolyBolt payload to the legacy RTDS payload shape."""
+        clean: dict = {}
+        if twap:
+            clean["window_s"] = int(payload.get("window_seconds") or 60)
+        source = payload.get("source")
+        if source is not None:
+            clean["source"] = source
+        if isinstance(payload.get("data"), list):
+            points = []
+            for item in payload.get("data") or []:
+                if not isinstance(item, dict):
+                    continue
+                value = self._polybolt_value(item)
+                try:
+                    ts_ms = float(item["timestamp"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if value is None:
+                    continue
+                point = {"timestamp": ts_ms, "value": value}
+                if item.get("full_accuracy_value") is not None:
+                    point["full_accuracy_value"] = item["full_accuracy_value"]
+                points.append(point)
+            if not points:
+                return None
+            clean["data"] = points
+            return clean
+        try:
+            ts_ms = float(payload["timestamp"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        value = self._polybolt_value(payload)
+        if value is None:
+            return None
+        clean["timestamp"] = ts_ms
+        clean["value"] = value
+        if payload.get("full_accuracy_value") is not None:
+            clean["full_accuracy_value"] = payload["full_accuracy_value"]
+        return clean
+
+    def _ingest_polybolt_raw(
+        self, asset: str, data: dict, payload: dict, recv_ts: float
+    ) -> None:
+        clean = self._normalized_payload(payload, twap=False)
+        if clean is None:
+            return
+        publish_ms = data.get("ts")
+        legacy = {
+            "topic": self.TOPIC,
+            "type": "update",
+            "timestamp": int(
+                float(publish_ms)
+                if publish_ms is not None
+                else recv_ts * 1000.0
+            ),
+            "payload": {"symbol": symbol_for(asset), **clean},
+        }
+        self._process(asset, legacy, recv_ts)
+
+    def _ingest_polybolt_twap(
+        self, asset: str, data: dict, payload: dict, recv_ts: float
+    ) -> None:
+        clean = self._normalized_payload(payload, twap=True)
+        if clean is None:
+            return
+        publish_ms = data.get("ts")
+        legacy = {
+            "topic": self.TWAP_TOPIC,
+            "type": "update",
+            "timestamp": int(
+                float(publish_ms)
+                if publish_ms is not None
+                else recv_ts * 1000.0
+            ),
+            "payload": {"symbol": symbol_for(asset), **clean},
+        }
+        # _process records the tap but excludes TWAP from the raw buffer.
+        self._process(asset, legacy, recv_ts)
+
     def _handle_any(self, msg, recv_ts: float | None = None) -> None:
         """Route one multiplexed RTDS message by its payload symbol."""
         try:

@@ -11,9 +11,11 @@ import json
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from src.config import RuntimeConfig, get_asset_strategy_defaults
 from src.feeds.clob_ws import ClobWsFeed
-from src.feeds.rtds import RtdsFeed, SYMBOLS
+from src.feeds.rtds import POLYBOLT_SYMBOLS, RtdsFeed, SYMBOLS
 from src.market.models import WindowMarket
 from src.recording.recorder import Recorder
 from src.strategy.engine import StrategyEngine
@@ -62,26 +64,170 @@ def _market(asset: str) -> WindowMarket:
 
 
 # ── RTDS: one connection, every symbol ───────────────────────────────────
-def test_rtds_subscriptions_multiplex_every_symbol():
+def test_rtds_subscriptions_cover_every_polybolt_symbol():
     assets = ["BTC", "ETH", "BNB", "SOL", "XRP", "DOGE", "HYPE"]
     feed = RtdsFeed(assets, "wss://example.invalid", twap_topic=True)
 
     subs = feed.subscriptions()
     assert len(subs) == len(assets) * 2
-    assert {json.loads(sub["filters"])["symbol"] for sub in subs} == {
-        "btc/usd", "eth/usd", "bnb/usd", "sol/usd",
-        "xrp/usd", "doge/usd", "hype/usd",
+    assert {sub["channel"] for sub in subs} == {
+        "price.crypto", "price.crypto.twap",
+    }
+    assert {sub["filter"]["symbol"] for sub in subs} == {
+        "btcusd", "ethusd", "bnbusd", "solusd",
+        "xrpusd", "dogeusd", "hypeusd",
     }
     assert set(SYMBOLS) == set(assets)
+    assert set(POLYBOLT_SYMBOLS) == set(assets)
 
 
 def test_rtds_asset_subscription_only_targets_that_symbol():
     feed = RtdsFeed(["BTC", "ETH"], "wss://example.invalid", twap_topic=True)
     subs = feed.subscriptions("ETH")
     assert len(subs) == 2
-    assert {
-        json.loads(sub["filters"])["symbol"] for sub in subs
-    } == {"eth/usd"}
+    assert {sub["filter"]["symbol"] for sub in subs} == {"ethusd"}
+    assert subs[0]["channel"] == "price.crypto"
+    assert subs[1]["channel"] == "price.crypto.twap"
+    assert subs[1]["filter"]["window_seconds"] == 60
+
+
+def test_polybolt_auth_and_subscribe_frames():
+    feed = RtdsFeed(
+        ["BTC"],
+        "wss://example.invalid",
+        api_key="key",
+        api_secret="secret",
+        api_passphrase="pass",
+        chainlink_api_key="chainlink",
+    )
+    auth = feed.auth_frame("BTC")
+    assert auth["op"] == "auth"
+    assert auth["auth"] == {
+        "apiKey": "key", "secret": "secret", "passphrase": "pass",
+    }
+    assert auth["chainlink_api_key"] == "chainlink"
+    sub = feed.subscribe_frame("BTC")
+    assert sub["op"] == "subscribe"
+    assert sub["subscriptions"] == [
+        {
+            "channel": "price.crypto",
+            "filter": {"symbol": "btcusd", "provider": "chainlink"},
+        }
+    ]
+
+
+def test_polybolt_snapshot_and_live_updates_normalize_to_legacy_shape():
+    seen = []
+    feed = RtdsFeed(
+        ["BTC"], "wss://example.invalid", twap_topic=True,
+        on_message=lambda asset, ts, data: seen.append(data),
+    )
+    snapshot = {
+        "v": 1,
+        "channel": "price.crypto",
+        "seq": 1,
+        "ts": 1_700_000_000_000,
+        "snapshot": True,
+        "payload": {
+            "symbol": "btcusd",
+            "source": "chainlink",
+            "data": [
+                {"timestamp": 1_700_000_000_000, "value": 100.0,
+                 "full_accuracy_value": "100.0"},
+                {"timestamp": 1_700_000_001_000, "value": 101.0,
+                 "full_accuracy_value": "101.0"},
+            ],
+        },
+    }
+    live = {
+        "v": 1,
+        "channel": "price.crypto",
+        "seq": 2,
+        "ts": 1_700_000_002_000,
+        "payload": {
+            "symbol": "btcusd",
+            "source": "chainlink",
+            "timestamp": 1_700_000_002_000,
+            "value": 102.0,
+            "full_accuracy_value": "102.0",
+        },
+    }
+    twap = {
+        "v": 1,
+        "channel": "price.crypto.twap",
+        "seq": 1,
+        "ts": 1_700_000_003_000,
+        "payload": {
+            "symbol": "btcusd",
+            "source": "chainlink",
+            "timestamp": 1_700_000_003_000,
+            "value": 101.5,
+            "full_accuracy_value": "101.5",
+            "window_seconds": 60,
+        },
+    }
+    feed._handle_polybolt("BTC", json.dumps(snapshot), 5.0)
+    feed._handle_polybolt("BTC", json.dumps(live), 6.0)
+    feed._handle_polybolt("BTC", json.dumps(twap), 7.0)
+
+    buf = feed.buffer("BTC")
+    assert buf.points() == 3
+    assert buf.latest_price() == 102.0
+    assert [data["topic"] for data in seen] == [
+        "crypto_prices_chainlink",
+        "crypto_prices_chainlink",
+        "crypto_prices_twap_sixty",
+    ]
+    assert seen[0]["payload"]["symbol"] == "btc/usd"
+    assert seen[0]["payload"]["data"][0]["value"] == 100.0
+    assert seen[1]["payload"]["value"] == 102.0
+    assert seen[2]["payload"]["window_s"] == 60
+
+
+def test_polybolt_error_frame_raises():
+    feed = RtdsFeed(["BTC"], "wss://example.invalid")
+    with pytest.raises(ConnectionError):
+        feed._handle_polybolt(
+            "BTC",
+            json.dumps({"op": "error", "code": "chainlink_key_required"}),
+            1.0,
+        )
+
+
+class _FakeWs:
+    def __init__(self, messages):
+        self.messages = list(messages)
+
+    async def recv(self):
+        if self.messages:
+            return json.dumps(self.messages.pop(0))
+        await asyncio.sleep(3600)
+
+
+async def test_polybolt_wait_authed_accepts_ack():
+    feed = RtdsFeed(
+        ["BTC"], "wss://example.invalid",
+        api_key="k", api_secret="s", api_passphrase="p",
+    )
+    feed._running = True
+    await feed._wait_authed(
+        _FakeWs([{"op": "authed", "rid": "auth-BTC"}]), "BTC", 1.0
+    )
+
+
+async def test_polybolt_wait_authed_raises_on_auth_error():
+    feed = RtdsFeed(
+        ["BTC"], "wss://example.invalid",
+        api_key="k", api_secret="s", api_passphrase="p",
+    )
+    feed._running = True
+    with pytest.raises(ConnectionError):
+        await feed._wait_authed(
+            _FakeWs([{"op": "error", "code": "auth_invalid"}]),
+            "BTC",
+            1.0,
+        )
+    assert "auth_invalid" in feed.last_error["BTC"]
 
 
 def test_rtds_routes_multiplexed_messages_by_symbol():
